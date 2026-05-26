@@ -1,0 +1,1753 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TriangleMaster – Aventura Geométrica</title>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka+One&family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
+
+<!-- ══════════════════════════════════════════════════════
+     SISTEMA DE AUTENTICACIÓN LOCAL (sin Firebase)
+     Usuarios y progreso guardados en localStorage
+     ══════════════════════════════════════════════════════ -->
+<script>
+/* ─── usuario especial del docente ───────────────────── */
+const ADMIN_USERNAME = "docente";
+
+/* ══════════════════════════════════════════════════════
+   HELPERS localStorage
+   ══════════════════════════════════════════════════════ */
+function _lsGet(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch(e) { return null; }
+}
+function _lsSet(key, val) {
+  localStorage.setItem(key, JSON.stringify(val));
+}
+
+function _getUsers()    { return _lsGet('tm_users')    || {}; }
+function _getProgress() { return _lsGet('tm_progress') || {}; }
+function _saveUsers(u)  { _lsSet('tm_users', u); }
+function _saveProgress(p){ _lsSet('tm_progress', p); }
+
+function _uid(username) {
+  let h = 0;
+  for (let i = 0; i < username.length; i++) h = Math.imul(31, h) + username.charCodeAt(i) | 0;
+  return 'uid_' + Math.abs(h).toString(16);
+}
+
+async function saveProgress(uid, data) {
+  const all = _getProgress();
+  all[uid] = { ...all[uid], ...data };
+  _saveProgress(all);
+}
+async function loadProgress(uid) {
+  const all = _getProgress();
+  return all[uid] || null;
+}
+async function saveUserMeta(uid, displayName) {
+  const all = _getUsers();
+  all[uid] = { uid, displayName, createdAt: Date.now() };
+  _saveUsers(all);
+}
+async function getAllUsers() {
+  const users = _getUsers();
+  const progress = _getProgress();
+  return Object.values(users).map(u => ({ ...u, progress: progress[u.uid] || null }));
+}
+async function deleteUser_data(uid) {
+  const users = _getUsers();
+  const progress = _getProgress();
+  delete users[uid];
+  delete progress[uid];
+  _saveUsers(users);
+  _saveProgress(progress);
+}
+async function deleteAllUsers() {
+  _saveUsers({});
+  _saveProgress({});
+}
+
+/* ── Auth solo por nombre de usuario ── */
+function _authLogin(username) {
+  if (username.toLowerCase() === ADMIN_USERNAME) {
+    return { uid: _uid(username), username: ADMIN_USERNAME, displayName: 'Docente', isAdmin: true };
+  }
+  const users = _getUsers();
+  const uid = _uid(username.toLowerCase());
+  const user = users[uid];
+  if (!user) throw { code: 'auth/user-not-found' };
+  return { uid, username: username.toLowerCase(), displayName: user.displayName };
+}
+
+function _authRegister(username) {
+  const key = username.toLowerCase();
+  if (key === ADMIN_USERNAME) throw { code: 'auth/reserved-username' };
+  const uid = _uid(key);
+  const users = _getUsers();
+  if (users[uid]) throw { code: 'auth/username-taken' };
+  users[uid] = { uid, displayName: username, createdAt: Date.now() };
+  _saveUsers(users);
+  return { uid, username: key, displayName: username };
+}
+
+/* ══════════════════════════════════════════════════════
+   EXPONER AL SCOPE GLOBAL
+   ══════════════════════════════════════════════════════ */
+window._FB = {
+  ADMIN_USERNAME,
+  saveProgress, loadProgress, saveUserMeta,
+  getAllUsers, deleteUser_data, deleteAllUsers,
+  _authLogin, _authRegister,
+  signOut: async () => {
+    _lsSet('tm_session', null);
+    window._currentUser = null;
+    showScreen('auth');
+  }
+};
+
+/* ──────────────────────────────────────────────────────
+   INICIO: restaurar sesión guardada
+   ────────────────────────────────────────────────────── */
+document.addEventListener('DOMContentLoaded', async () => {
+  const session = _lsGet('tm_session');
+  if (session && session.uid) {
+    window._currentUser = session;
+    if (session.isAdmin) {
+      showScreen('admin');
+      loadAdminPanel();
+    } else {
+      resetState();
+      const saved = await loadProgress(session.uid);
+      if (saved) {
+        Object.assign(state, saved);
+        state.timerInterval = null;
+      }
+      state.playerName = session.displayName;
+      goToMap();
+    }
+  } else {
+    window._currentUser = null;
+    showScreen('auth');
+  }
+});
+</script>
+
+<style>
+:root {
+  --bg:      #0d0d2b;
+  --bg2:     #12123a;
+  --card:    #1a1a4e;
+  --card2:   #1f1f5e;
+  --accent1: #f7c948;
+  --accent2: #ff6b6b;
+  --accent3: #4ecdc4;
+  --accent4: #a78bfa;
+  --green:   #6ee7b7;
+  --white:   #f0f0ff;
+  --gray:    #8888bb;
+  --shadow:  0 8px 32px rgba(0,0,0,0.5);
+  --radius:  18px;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: 'Nunito', sans-serif;
+  background: var(--bg);
+  color: var(--white);
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* STARS BG */
+.stars { position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background: radial-gradient(ellipse at 20% 50%, rgba(78,205,196,0.07) 0%, transparent 60%),
+              radial-gradient(ellipse at 80% 20%, rgba(167,139,250,0.07) 0%, transparent 60%); }
+.stars::before {
+  content:''; position:absolute; inset:0;
+  background-image:
+    radial-gradient(1.5px 1.5px at 10% 15%, rgba(255,255,255,.6) 0%, transparent 100%),
+    radial-gradient(1px   1px   at 30% 75%, rgba(255,255,255,.4) 0%, transparent 100%),
+    radial-gradient(2px   2px   at 55% 30%, rgba(255,255,255,.7) 0%, transparent 100%),
+    radial-gradient(1px   1px   at 70% 85%, rgba(255,255,255,.5) 0%, transparent 100%),
+    radial-gradient(2px   2px   at 85% 10%, rgba(255,255,255,.8) 0%, transparent 100%),
+    radial-gradient(1px   1px   at 45% 60%, rgba(255,255,255,.4) 0%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 15% 90%, rgba(255,255,255,.6) 0%, transparent 100%),
+    radial-gradient(1px   1px   at 90% 45%, rgba(255,255,255,.5) 0%, transparent 100%);
+}
+
+.screen { position:relative; z-index:1; min-height:100vh; display:flex;
+          flex-direction:column; align-items:center; justify-content:center; padding:20px; }
+.hidden { display:none !important; }
+
+/* ══════════ AUTH SCREEN ══════════ */
+.auth-card {
+  background: var(--card); border-radius: var(--radius);
+  padding: 40px 36px; width: 100%; max-width: 440px;
+  border: 1px solid rgba(167,139,250,.25);
+  box-shadow: 0 24px 60px rgba(0,0,0,.6);
+  animation: slideIn .45s ease-out;
+}
+.auth-logo {
+  text-align: center; margin-bottom: 28px;
+}
+.auth-logo .game-title {
+  font-family: 'Fredoka One', cursive;
+  font-size: 2.4rem;
+  background: linear-gradient(135deg, var(--accent1), var(--accent3), var(--accent4));
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;
+  filter: drop-shadow(0 0 18px rgba(247,201,72,.35));
+}
+.auth-logo p { color: var(--gray); font-size: .95rem; margin-top: 4px; }
+
+.auth-tabs { display:flex; gap:6px; margin-bottom:28px; background:var(--bg2);
+             border-radius: 50px; padding:4px; }
+.auth-tab  { flex:1; padding:10px; border:none; border-radius:50px;
+             font-family:'Nunito',sans-serif; font-size:1rem; font-weight:700;
+             cursor:pointer; transition:all .25s; background:transparent; color:var(--gray); }
+.auth-tab.active { background:var(--accent4); color:#fff;
+                   box-shadow:0 4px 16px rgba(167,139,250,.4); }
+
+.input-group { width:100%; margin-bottom:20px; }
+.input-group label { display:block; font-weight:700; margin-bottom:8px;
+                     color:var(--accent1); font-size:.95rem; }
+.input-group input {
+  width:100%; padding:13px 18px;
+  background:var(--card2); border:2px solid rgba(167,139,250,.25);
+  border-radius:var(--radius); font-family:'Nunito',sans-serif;
+  font-size:1.05rem; color:var(--white); outline:none;
+  transition:border-color .3s, box-shadow .3s;
+}
+.input-group input:focus { border-color:var(--accent3);
+  box-shadow:0 0 0 4px rgba(78,205,196,.15); }
+.input-group input::placeholder { color:var(--gray); }
+.input-group input.err { border-color:var(--accent2); }
+
+.auth-msg { min-height:24px; font-size:.9rem; text-align:center;
+            margin-bottom:12px; font-weight:700; }
+.auth-msg.error  { color:var(--accent2); }
+.auth-msg.ok     { color:var(--green); }
+
+/* BUTTONS */
+.btn { padding:13px 32px; border:none; border-radius:50px;
+       font-family:'Fredoka One',cursive; font-size:1.15rem;
+       cursor:pointer; transition:transform .2s, box-shadow .2s; letter-spacing:.5px; }
+.btn:hover  { transform:translateY(-3px); }
+.btn:active { transform:translateY(1px); }
+.btn-primary  { background:linear-gradient(135deg,var(--accent1),#f9a825); color:#1a1a00;
+                box-shadow:0 6px 24px rgba(247,201,72,.4); }
+.btn-primary:hover  { box-shadow:0 10px 32px rgba(247,201,72,.6); }
+.btn-secondary{ background:linear-gradient(135deg,var(--accent3),#00897b); color:#001a18;
+                box-shadow:0 6px 24px rgba(78,205,196,.4); }
+.btn-danger   { background:linear-gradient(135deg,var(--accent2),#c62828); color:#fff;
+                box-shadow:0 6px 24px rgba(255,107,107,.4); }
+.btn-purple   { background:linear-gradient(135deg,var(--accent4),#7c3aed); color:#fff;
+                box-shadow:0 6px 24px rgba(167,139,250,.4); }
+.btn-ghost    { background:rgba(255,255,255,.06); color:var(--gray);
+                border:1px solid rgba(255,255,255,.12); }
+.btn-sm       { padding:8px 20px; font-size:.95rem; }
+.btn-block    { width:100%; }
+.btn-loading  { opacity:.6; pointer-events:none; }
+
+/* ══════════ WORLD MAP ══════════ */
+.welcome-title {
+  font-family:'Fredoka One',cursive;
+  font-size:clamp(2.5rem,8vw,5rem); text-align:center; line-height:1.1;
+  background:linear-gradient(135deg,var(--accent1),var(--accent3),var(--accent4));
+  -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text;
+  filter:drop-shadow(0 0 30px rgba(247,201,72,.3));
+  animation:titlePulse 3s ease-in-out infinite;
+}
+@keyframes titlePulse {
+  0%,100% { filter:drop-shadow(0 0 20px rgba(247,201,72,.3)); }
+  50%      { filter:drop-shadow(0 0 40px rgba(78,205,196,.5)); }
+}
+.world-map { display:flex; flex-direction:column; align-items:center;
+             gap:20px; width:100%; max-width:700px; padding:20px; }
+.map-title { font-family:'Fredoka One',cursive; font-size:2rem; text-align:center; color:var(--accent1); }
+.player-info { background:var(--card); border-radius:var(--radius); padding:14px 28px;
+               text-align:center; border:1px solid rgba(167,139,250,.2);
+               font-weight:700; font-size:1.1rem; display:flex; gap:16px;
+               align-items:center; flex-wrap:wrap; justify-content:center; }
+.player-info span { color:var(--accent3); }
+
+.worlds-grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; width:100%; }
+.world-card { background:var(--card); border-radius:var(--radius); padding:24px;
+              text-align:center; cursor:pointer; border:2px solid transparent;
+              transition:transform .3s, box-shadow .3s, border-color .3s;
+              position:relative; overflow:hidden; }
+.world-card::before { content:''; position:absolute; inset:0;
+  background:var(--world-color,rgba(247,201,72,.05)); transition:opacity .3s; }
+.world-card:hover { transform:translateY(-6px); }
+.world-card.unlocked:hover { box-shadow:0 12px 40px var(--world-shadow,rgba(247,201,72,.3));
+                             border-color:var(--world-border,rgba(247,201,72,.5)); }
+.world-card.locked    { opacity:.4; cursor:not-allowed; }
+.world-card.completed { border-color:var(--green); }
+.world-card.completed::after { content:'✓'; position:absolute; top:10px; right:14px;
+  font-size:1.4rem; color:var(--green); font-weight:900; }
+.world-icon  { font-size:3rem; margin-bottom:12px; display:block; }
+.world-num   { font-family:'Fredoka One',cursive; font-size:.85rem; letter-spacing:2px;
+               text-transform:uppercase; margin-bottom:4px; opacity:.7; }
+.world-name  { font-family:'Fredoka One',cursive; font-size:1.15rem; margin-bottom:8px; }
+.world-desc  { font-size:.8rem; color:var(--gray); line-height:1.4; }
+.world-stars { margin-top:10px; font-size:1.1rem; }
+.lock-icon   { font-size:2.5rem; margin-bottom:8px; display:block; }
+.map-actions { display:flex; gap:12px; flex-wrap:wrap; justify-content:center; }
+
+/* ══════════ GAME SCREEN ══════════ */
+.game-container { width:100%; max-width:680px; }
+.game-header { display:flex; align-items:center; gap:12px; margin-bottom:20px; flex-wrap:wrap; }
+.world-badge { background:var(--world-color-solid,var(--accent1)); color:#111;
+               padding:6px 16px; border-radius:50px; font-family:'Fredoka One',cursive; font-size:.95rem; }
+.question-counter { font-weight:700; font-size:.95rem; color:var(--gray); }
+.score-display { margin-left:auto; background:var(--card); padding:6px 16px;
+                 border-radius:50px; font-weight:700; font-size:.95rem;
+                 border:1px solid rgba(110,231,183,.3); color:var(--green); }
+.lives-bar { display:flex; gap:8px; margin-bottom:16px; align-items:center; }
+.lives-label { font-size:.9rem; color:var(--gray); font-weight:700; margin-right:4px; }
+.heart { font-size:1.4rem; transition:all .3s; }
+.heart.lost { opacity:.2; filter:grayscale(1); transform:scale(.8); }
+.timer-wrap { width:100%; height:10px; background:rgba(255,255,255,.08);
+              border-radius:999px; margin-bottom:20px; overflow:hidden; }
+.timer-bar  { height:100%; border-radius:999px;
+              background:linear-gradient(90deg,var(--accent3),var(--accent1));
+              transition:width 1s linear, background 1s; width:100%; }
+.timer-bar.warning { background:linear-gradient(90deg,var(--accent2),var(--accent1)); }
+.timer-text { text-align:right; font-size:.85rem; font-weight:700; color:var(--gray); margin-bottom:4px; }
+.timer-text.warning { color:var(--accent2); }
+.question-card { background:var(--card); border-radius:var(--radius); padding:28px;
+                 margin-bottom:20px; border:1px solid rgba(255,255,255,.07);
+                 box-shadow:var(--shadow); animation:slideIn .4s ease-out; }
+@keyframes slideIn { from{opacity:0;transform:translateY(20px)} to{opacity:1;transform:translateY(0)} }
+.question-text { font-size:1.15rem; font-weight:700; line-height:1.5;
+                 margin-bottom:24px; color:var(--white); user-select:none; }
+.options-grid  { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.option-btn {
+  background:var(--card2); border:2px solid rgba(255,255,255,.08);
+  border-radius:14px; padding:14px 16px; font-family:'Nunito',sans-serif;
+  font-size:1rem; font-weight:700; color:var(--white); cursor:pointer;
+  transition:all .2s; text-align:left; line-height:1.3; user-select:none;
+}
+.option-btn:hover:not(:disabled) { border-color:var(--accent4);
+  background:rgba(167,139,250,.1); transform:translateX(4px); }
+.option-btn.correct { background:rgba(110,231,183,.15); border-color:var(--green); color:var(--green); }
+.option-btn.wrong   { background:rgba(255,107,107,.15); border-color:var(--accent2); color:var(--accent2); }
+.option-btn:disabled { cursor:not-allowed; }
+.feedback-msg { text-align:center; font-family:'Fredoka One',cursive; font-size:1.4rem;
+                padding:14px; border-radius:var(--radius); margin-bottom:16px;
+                animation:popIn .3s ease-out; }
+@keyframes popIn { from{transform:scale(.8);opacity:0} to{transform:scale(1);opacity:1} }
+.feedback-msg.correct-fb { background:rgba(110,231,183,.15); color:var(--green); border:1px solid var(--green); }
+.feedback-msg.wrong-fb   { background:rgba(255,107,107,.15); color:var(--accent2); border:1px solid var(--accent2); }
+.explanation { font-size:.95rem; color:var(--gray); text-align:center; margin-bottom:16px; line-height:1.5; }
+
+/* GAME OVER */
+.gameover-card { background:var(--card); border-radius:var(--radius); padding:40px;
+                 text-align:center; max-width:480px; border:2px solid var(--accent2);
+                 box-shadow:0 0 60px rgba(255,107,107,.2); animation:popIn .4s ease-out; }
+.gameover-icon  { font-size:5rem; margin-bottom:16px; }
+.gameover-title { font-family:'Fredoka One',cursive; font-size:2rem; color:var(--accent2); margin-bottom:12px; }
+.gameover-text  { color:var(--gray); margin-bottom:24px; line-height:1.6; }
+
+/* WORLD COMPLETE */
+.world-complete-card { background:var(--card); border-radius:var(--radius); padding:40px;
+                       text-align:center; max-width:500px; animation:popIn .4s ease-out; }
+.wc-icon  { font-size:5rem; margin-bottom:16px; animation:bounce .8s ease-in-out infinite alternate; }
+@keyframes bounce { from{transform:translateY(0)} to{transform:translateY(-12px)} }
+.wc-title { font-family:'Fredoka One',cursive; font-size:2rem; margin-bottom:12px;
+            background:linear-gradient(135deg,var(--accent1),var(--accent3));
+            -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }
+.wc-stats { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:20px 0; }
+.stat-box { background:var(--card2); border-radius:14px; padding:16px; }
+.stat-num { font-family:'Fredoka One',cursive; font-size:2rem; display:block; }
+.stat-label { font-size:.8rem; color:var(--gray); }
+
+/* FINAL */
+.final-card { background:var(--card); border-radius:var(--radius); padding:40px 32px;
+              text-align:center; max-width:600px; border:2px solid var(--accent1);
+              box-shadow:0 0 80px rgba(247,201,72,.2); animation:popIn .5s ease-out; }
+.trophy     { font-size:6rem; animation:bounce 1s ease-in-out infinite alternate; }
+.final-title { font-family:'Fredoka One',cursive; font-size:2.5rem; margin:12px 0;
+  background:linear-gradient(135deg,var(--accent1),var(--accent2),var(--accent3),var(--accent4));
+  -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }
+.final-name    { font-size:1.2rem; margin-bottom:8px; }
+.final-teacher { font-size:.9rem; color:var(--gray); margin-bottom:24px; }
+.progress-ring-wrap { display:flex; justify-content:center; margin:24px 0; position:relative; }
+.progress-ring-wrap .ring-label { position:absolute; top:50%; left:50%;
+  transform:translate(-50%,-50%); text-align:center; }
+.ring-pct { font-family:'Fredoka One',cursive; font-size:2.2rem; display:block; color:var(--accent1); }
+.ring-sub { font-size:.8rem; color:var(--gray); }
+.final-stats-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin:20px 0; }
+.fstat     { background:var(--card2); border-radius:12px; padding:12px 8px; }
+.fstat-num { font-family:'Fredoka One',cursive; font-size:1.5rem; display:block; }
+.fstat-lbl { font-size:.75rem; color:var(--gray); }
+.rank-badge { display:inline-block; padding:10px 28px; border-radius:50px;
+              font-family:'Fredoka One',cursive; font-size:1.2rem; margin:16px 0; }
+.certificate-note { font-size:.85rem; color:var(--gray); border-top:1px solid rgba(255,255,255,.07);
+                    padding-top:16px; margin-top:16px; }
+
+/* CONFETTI */
+.confetti-container { position:fixed; inset:0; pointer-events:none; z-index:9999; overflow:hidden; }
+.confetti-piece     { position:absolute; width:10px; height:10px; animation:confettiFall linear forwards; }
+@keyframes confettiFall {
+  0%   { transform:translateY(-10px) rotate(0deg); opacity:1; }
+  100% { transform:translateY(110vh) rotate(720deg); opacity:0; }
+}
+
+/* PROGRESS DOTS */
+.world-progress { display:flex; gap:6px; justify-content:center; margin-top:20px; }
+.wp-dot  { width:28px; height:8px; border-radius:4px; background:rgba(255,255,255,.12); transition:background .4s; }
+.wp-dot.done   { background:var(--green); }
+.wp-dot.active { background:var(--accent1); animation:wpPulse 1s ease-in-out infinite; }
+@keyframes wpPulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+
+/* ══════════ ADMIN PANEL ══════════ */
+.admin-screen { padding:24px; max-width:960px; width:100%; }
+.admin-header {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap;
+  gap:16px; margin-bottom:32px;
+  background:var(--card); border-radius:var(--radius); padding:20px 28px;
+  border:1px solid rgba(167,139,250,.3);
+}
+.admin-title { font-family:'Fredoka One',cursive; font-size:1.8rem;
+               background:linear-gradient(135deg,var(--accent4),var(--accent3));
+               -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }
+.admin-subtitle { font-size:.9rem; color:var(--gray); margin-top:2px; }
+.admin-actions { display:flex; gap:10px; flex-wrap:wrap; }
+
+.stats-strip { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+               gap:14px; margin-bottom:24px; }
+.stat-pill { background:var(--card); border-radius:14px; padding:16px 20px;
+             border:1px solid rgba(167,139,250,.15); }
+.stat-pill .num { font-family:'Fredoka One',cursive; font-size:2rem; color:var(--accent1); display:block; }
+.stat-pill .lbl { font-size:.8rem; color:var(--gray); }
+
+.users-table-wrap { background:var(--card); border-radius:var(--radius);
+                    overflow:hidden; border:1px solid rgba(167,139,250,.15); }
+.users-table { width:100%; border-collapse:collapse; }
+.users-table th { background:var(--card2); padding:14px 18px; text-align:left;
+                  font-size:.85rem; color:var(--accent4); font-weight:700; white-space:nowrap; }
+.users-table td { padding:13px 18px; border-top:1px solid rgba(255,255,255,.06);
+                  font-size:.9rem; vertical-align:middle; }
+.users-table tr:hover td { background:rgba(167,139,250,.05); }
+.progress-bar-mini { height:6px; border-radius:3px; background:rgba(255,255,255,.1);
+                     overflow:hidden; width:80px; display:inline-block; vertical-align:middle; }
+.progress-bar-mini-fill { height:100%; border-radius:3px;
+                          background:linear-gradient(90deg,var(--accent3),var(--accent1)); }
+.badge-stars { color:var(--accent1); font-size:.95rem; }
+.tag { display:inline-block; padding:3px 10px; border-radius:20px;
+       font-size:.75rem; font-weight:700; }
+.tag-done { background:rgba(110,231,183,.15); color:var(--green); }
+.tag-prog { background:rgba(247,201,72,.1); color:var(--accent1); }
+.tag-none { background:rgba(255,255,255,.06); color:var(--gray); }
+.btn-del-user { padding:5px 14px; font-size:.85rem; border-radius:20px; border:none;
+                background:rgba(255,107,107,.15); color:var(--accent2); cursor:pointer;
+                font-family:'Nunito',sans-serif; font-weight:700; transition:background .2s; }
+.btn-del-user:hover { background:rgba(255,107,107,.35); }
+.empty-admin { text-align:center; padding:48px; color:var(--gray); }
+
+/* MODAL */
+.modal-overlay { position:fixed; inset:0; background:rgba(0,0,0,.7); z-index:500;
+                 display:flex; align-items:center; justify-content:center; padding:20px; }
+.modal-box     { background:var(--card); border-radius:var(--radius); padding:36px;
+                 max-width:420px; width:100%; text-align:center; animation:popIn .3s ease-out;
+                 border:1px solid rgba(255,107,107,.3); }
+.modal-icon    { font-size:3.5rem; margin-bottom:12px; }
+.modal-title   { font-family:'Fredoka One',cursive; font-size:1.5rem; margin-bottom:10px; color:var(--accent2); }
+.modal-msg     { color:var(--gray); margin-bottom:24px; line-height:1.6; }
+.modal-actions { display:flex; gap:12px; justify-content:center; flex-wrap:wrap; }
+
+/* AVATAR */
+.avatar-corner { position:fixed; bottom:-10px; right:24px; z-index:100;
+                 display:flex; flex-direction:column; align-items:flex-end; pointer-events:none; }
+.avatar-bubble { background:white; color:#12123a; font-family:'Nunito',sans-serif;
+                 font-weight:800; font-size:.88rem; line-height:1.4;
+                 padding:10px 14px; border-radius:16px 16px 4px 16px;
+                 max-width:190px; text-align:center; margin-bottom:10px;
+                 box-shadow:0 4px 18px rgba(0,0,0,.28); animation:bubbleFloat 3s ease-in-out infinite;
+                 opacity:0; transition:opacity .5s; }
+.avatar-bubble.show { opacity:1; }
+.avatar-bubble::after { content:""; position:absolute; bottom:-8px; right:18px;
+  border-left:8px solid transparent; border-right:8px solid transparent; border-top:9px solid white; }
+@keyframes bubbleFloat { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-5px)} }
+.av-fig { position:relative; width:140px; height:200px;
+          animation:avFloat 5s ease-in-out infinite; flex-shrink:0; }
+@keyframes avFloat { 0%,100%{transform:translateY(0px)} 50%{transform:translateY(-8px)} }
+.av-head { position:absolute; top:22px; left:50%; transform:translateX(-50%);
+           width:88px; height:108px; background:linear-gradient(to bottom,#c97b4c,#9d5c36);
+           border-radius:48% 48% 45% 45%; z-index:5; overflow:hidden; }
+.av-hair { position:absolute; top:-2px; left:0; width:100%; height:36px;
+           background:radial-gradient(circle at 50% 10%,#2d221f 0%,#1c1413 70%);
+           border-radius:14px 14px 10px 10px; }
+.av-fade-l,.av-fade-r { position:absolute; top:23px; width:8px; height:30px;
+                         background:linear-gradient(to bottom,#221918,#9d5c36); }
+.av-fade-l { left:0; border-radius:0 8px 8px 0; }
+.av-fade-r { right:0; border-radius:8px 0 0 8px; }
+.av-ear { position:absolute; width:14px; height:22px; background:#b86b41; top:63px; z-index:4; }
+.av-ear.l { left:34px; border-radius:50% 0 0 50%; }
+.av-ear.r { right:34px; border-radius:0 50% 50% 0; }
+.av-brow { position:absolute; width:20px; height:4px; background:#1e120f;
+           border-radius:8px; top:43px; z-index:9; }
+.av-brow.l { left:18px; transform:rotate(-5deg); }
+.av-brow.r { right:18px; transform:rotate(5deg); }
+.av-eye  { position:absolute; width:20px; height:20px; background:white;
+           border-radius:50%; overflow:hidden; top:50px; z-index:10; }
+.av-eye.l { left:18px; }
+.av-eye.r { right:18px; }
+.av-iris  { position:absolute; width:11px; height:11px; background:#2f1a12;
+            border-radius:50%; top:4px; left:4px; transition:transform .08s linear; }
+.av-pupil { width:5px; height:5px; background:black; border-radius:50%;
+            position:absolute; top:3px; left:3px; }
+.av-shine { position:absolute; width:2px; height:2px; background:white;
+            border-radius:50%; top:1px; left:1px; }
+.av-eyelid { position:absolute; top:-22px; left:0; width:100%; height:100%;
+             background:#b76d43; border-radius:50%; z-index:20; animation:avBlink 5s infinite; }
+@keyframes avBlink { 0%,46%,48%,100%{top:-22px} 47%{top:0} }
+.av-nose { position:absolute; width:11px; height:16px; background:linear-gradient(to right,#b86b41,#d28b5b);
+           top:68px; left:38px; border-radius:40%; z-index:11; }
+.av-mustache { position:absolute; width:35px; height:9px; border-top:2px solid #1b1413;
+               border-radius:50%; top:86px; left:26px; z-index:13; }
+.av-mouth { position:absolute; width:28px; height:8px; top:95px; left:30px; z-index:12; }
+.av-mouth::before { content:""; position:absolute; width:28px; height:4px;
+  background:#8f3a2a; top:0; left:0; border-radius:12px 12px 5px 5px; }
+.av-mouth::after  { content:""; position:absolute; width:26px; height:5px;
+  background:#a44b38; top:3px; left:1px; border-radius:0 0 14px 14px; }
+.av-beard { position:absolute; width:84px; height:55px;
+  border:3px solid rgba(15,10,10,.95); border-top:none;
+  border-radius:0 0 54px 54px; top:55px; left:2px; opacity:.92; z-index:7; }
+.av-beard-center { position:absolute; width:16px; height:18px; left:36px; top:102px;
+  z-index:8; background:linear-gradient(to bottom,#120d0d,#1a1312);
+  clip-path:polygon(0% 0%,100% 0%,72% 100%,28% 100%); }
+.av-neck { position:absolute; width:30px; height:30px;
+           background:linear-gradient(to bottom,#9e5c35,#8b4f2e);
+           top:118px; left:50%; transform:translateX(-50%);
+           border-radius:0 0 10px 10px; z-index:1; }
+.av-shirt { position:absolute; bottom:0; left:50%; transform:translateX(-50%);
+            width:126px; height:92px; background:#2f467e;
+            border-radius:16px 16px 0 0; z-index:0; overflow:hidden; }
+.av-shirt-neck { position:absolute; top:-7px; left:50%; transform:translateX(-50%);
+                 width:50px; height:30px; background:#1e3060; border-radius:0 0 30px 30px; }
+.av-arm { position:absolute; width:28px; height:72px; background:#2f467e; top:128px; z-index:-1; }
+.av-arm.l { left:14px; border-radius:14px 0 14px 14px; transform:rotate(8deg); }
+.av-arm.r { right:14px; border-radius:0 14px 14px 14px; transform:rotate(-8deg); }
+.av-sleeve { position:absolute; width:30px; height:20px; background:#c97b4c; top:194px; z-index:1; }
+.av-sleeve.l { left:12px; border-radius:0 0 10px 10px; transform:rotate(8deg); }
+.av-sleeve.r { right:12px; border-radius:0 0 10px 10px; transform:rotate(-8deg); }
+
+/* TOAST */
+.toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%) translateY(80px);
+         background:var(--card2); color:var(--white); padding:14px 28px;
+         border-radius:50px; font-weight:700; font-size:.95rem;
+         box-shadow:0 8px 32px rgba(0,0,0,.5); z-index:9000;
+         transition:transform .4s cubic-bezier(.34,1.56,.64,1); border:1px solid rgba(255,255,255,.1); }
+.toast.show { transform:translateX(-50%) translateY(0); }
+
+/* ══════════ RANKING / CLASIFICATORIAS ══════════ */
+.ranking-screen { padding:24px; max-width:800px; width:100%; }
+.ranking-header { background:var(--card); border-radius:var(--radius); padding:20px 28px;
+  margin-bottom:24px; border:1px solid rgba(247,201,72,.3);
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; }
+.ranking-title { font-family:'Fredoka One',cursive; font-size:1.8rem;
+  background:linear-gradient(135deg,var(--accent1),var(--accent2));
+  -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }
+.ranking-tabs { display:flex; gap:6px; margin-bottom:20px; background:var(--card2);
+  border-radius:50px; padding:4px; flex-wrap:wrap; }
+.ranking-tab { flex:1; min-width:80px; padding:9px 14px; border:none; border-radius:50px;
+  font-family:'Nunito',sans-serif; font-size:.9rem; font-weight:700;
+  cursor:pointer; transition:all .25s; background:transparent; color:var(--gray); }
+.ranking-tab.active { background:var(--accent1); color:#111;
+  box-shadow:0 4px 16px rgba(247,201,72,.4); }
+.ranking-table-wrap { background:var(--card); border-radius:var(--radius);
+  overflow:hidden; border:1px solid rgba(167,139,250,.15); }
+.ranking-table { width:100%; border-collapse:collapse; }
+.ranking-table th { background:var(--card2); padding:13px 16px; text-align:left;
+  font-size:.85rem; color:var(--accent4); font-weight:700; white-space:nowrap; }
+.ranking-table td { padding:12px 16px; border-top:1px solid rgba(255,255,255,.06);
+  font-size:.9rem; vertical-align:middle; }
+.ranking-table tr:hover td { background:rgba(167,139,250,.05); }
+.rank-pos { font-family:'Fredoka One',cursive; font-size:1.3rem; }
+.rank-1st { color:#f7c948; } .rank-2nd { color:#c0c0c0; } .rank-3rd { color:#cd7f32; }
+.rank-me  { background:rgba(78,205,196,.08) !important; }
+.rank-me td { color:var(--accent3) !important; }
+.ranking-empty { text-align:center; padding:40px; color:var(--gray); }
+
+/* SAVE indicator */
+.save-indicator { position:fixed; top:16px; right:16px; z-index:200;
+                  background:rgba(110,231,183,.15); border:1px solid var(--green);
+                  color:var(--green); padding:6px 16px; border-radius:50px;
+                  font-size:.8rem; font-weight:700; opacity:0; transition:opacity .4s; }
+.save-indicator.show { opacity:1; }
+
+@media (max-width:520px) {
+  .worlds-grid { grid-template-columns:1fr; }
+  .options-grid { grid-template-columns:1fr; }
+  .final-stats-grid { grid-template-columns:repeat(2,1fr); }
+  .wc-stats { grid-template-columns:1fr; }
+  .admin-screen { padding:12px; }
+  .users-table th, .users-table td { padding:10px 10px; font-size:.8rem; }
+}
+</style>
+</head>
+<body>
+
+<div class="stars"></div>
+<div id="confetti-container" class="confetti-container"></div>
+<div id="save-indicator" class="save-indicator">💾 Guardado</div>
+<div id="toast" class="toast"></div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: AUTH (solo nombre de usuario)
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-auth" class="screen">
+  <div class="auth-card">
+    <div class="auth-logo">
+      <div class="game-title">📐 TriangleMaster</div>
+      <p>Aventura Geométrica · Tu progreso se guarda localmente</p>
+      <p style="margin-top:10px;font-size:1rem;font-weight:800;color:var(--accent1);letter-spacing:.5px;">
+        Lic. Jiménez Cantillo
+      </p>
+    </div>
+
+    <div class="input-group">
+      <label>¿Cómo te llamas?</label>
+      <input type="text" id="login-username" placeholder="Escribe tu nombre…" autocomplete="username"
+             onkeydown="if(event.key==='Enter')doLogin()">
+    </div>
+    <div class="auth-msg" id="login-msg"></div>
+    <button class="btn btn-primary btn-block" id="btn-login" onclick="doLogin()">Entrar al juego 🚀</button>
+
+    <p style="text-align:center;margin-top:20px;font-size:.8rem;color:var(--gray);">
+      🔒 Tu progreso se guarda automáticamente en este dispositivo
+    </p>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: MAPA DE MUNDOS
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-map" class="screen hidden">
+  <div class="world-map">
+    <h1 class="welcome-title">📐 Triangle<br>Master</h1>
+    <div class="player-info">
+      👤 <span id="map-player-name">Jugador</span>
+      &nbsp;·&nbsp; ⭐ Puntaje total: <span id="map-total-score">0</span>
+    </div>
+    <p style="color:var(--gray);font-size:.85rem;">Elige un mundo para explorar</p>
+    <div class="worlds-grid" id="worlds-grid"></div>
+    <div class="world-progress" id="map-progress"></div>
+    <div class="map-actions">
+      <button class="btn btn-ghost btn-sm" onclick="showRanking()">🏆 Clasificatorias</button>
+      <button class="btn btn-ghost btn-sm" onclick="doSignOut()">🚪 Cerrar sesión</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: JUEGO
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-game" class="screen hidden">
+  <div class="game-container">
+    <div class="game-header">
+      <span class="world-badge" id="game-world-badge"></span>
+      <span class="question-counter" id="game-q-counter">Pregunta 1/8</span>
+      <span class="score-display">⭐ <span id="game-score">0</span></span>
+    </div>
+    <div class="lives-bar" id="lives-bar"></div>
+    <div class="timer-text" id="timer-text">⏱ 30s</div>
+    <div class="timer-wrap"><div class="timer-bar" id="timer-bar"></div></div>
+    <div class="question-card" id="question-card">
+      <p class="question-text" id="question-text"></p>
+      <div class="question-svg" id="question-svg"></div>
+      <div class="options-grid" id="options-grid"></div>
+    </div>
+    <div id="feedback-area"></div>
+    <div id="next-btn-area" style="text-align:center;margin-top:10px;"></div>
+    <div style="text-align:center;margin-top:16px;">
+      <button class="btn btn-ghost btn-sm" onclick="confirmGoToMap()">↩ Mapa</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: GAME OVER
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-gameover" class="screen hidden">
+  <div class="gameover-card">
+    <div class="gameover-icon">💔</div>
+    <div class="gameover-title">¡Sin vidas!</div>
+    <p class="gameover-text">No te rindas, <strong id="go-name"></strong>.<br>El conocimiento llega con práctica. ¡Inténtalo de nuevo!</p>
+    <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
+      <button class="btn btn-primary"   onclick="retryWorld()">🔄 Reintentar</button>
+      <button class="btn btn-secondary" onclick="goToMap()">🗺️ Al Mapa</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: MUNDO COMPLETADO
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-world-complete" class="screen hidden">
+  <div class="world-complete-card">
+    <div class="wc-icon" id="wc-icon">🎉</div>
+    <div class="wc-title" id="wc-title">¡Mundo Completado!</div>
+    <p id="wc-msg" style="color:var(--gray);margin-bottom:20px;"></p>
+    <div class="wc-stats">
+      <div class="stat-box"><span class="stat-num" style="color:var(--green)"  id="wc-correct">0</span><span class="stat-label">Correctas</span></div>
+      <div class="stat-box"><span class="stat-num" style="color:var(--accent2)" id="wc-wrong">0</span><span class="stat-label">Incorrectas</span></div>
+      <div class="stat-box"><span class="stat-num" style="color:var(--accent1)" id="wc-score">0</span><span class="stat-label">Puntaje</span></div>
+      <div class="stat-box"><span class="stat-num" id="wc-pct">0%</span><span class="stat-label">Aciertos</span></div>
+    </div>
+    <div style="font-size:2rem;margin:10px 0;" id="wc-stars">☆☆☆</div>
+    <button class="btn btn-primary" id="wc-next-btn" onclick="goToMap()">Continuar 🗺️</button>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: FINAL
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-final" class="screen hidden">
+  <div class="final-card">
+    <div class="trophy">🏆</div>
+    <div class="final-title">¡Lo lograste!</div>
+    <p class="final-name">¡Felicitaciones, <strong id="final-name"></strong>!</p>
+    <p class="final-teacher">Has dominado los 4 mundos de TriangleMaster</p>
+    <div class="progress-ring-wrap">
+      <svg width="140" height="140" viewBox="0 0 140 140">
+        <circle cx="70" cy="70" r="58" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="12"/>
+        <circle id="ring-circle" cx="70" cy="70" r="58" fill="none"
+                stroke="url(#ringGrad)" stroke-width="12" stroke-linecap="round"
+                stroke-dasharray="364" stroke-dashoffset="364"
+                transform="rotate(-90 70 70)" style="transition:stroke-dashoffset 1.5s ease-out;"/>
+        <defs><linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%"   stop-color="#f7c948"/>
+          <stop offset="100%" stop-color="#4ecdc4"/>
+        </linearGradient></defs>
+      </svg>
+      <div class="ring-label">
+        <span class="ring-pct" id="ring-pct">0%</span>
+        <span class="ring-sub">Aciertos</span>
+      </div>
+    </div>
+    <div class="final-stats-grid" id="final-stats"></div>
+    <div class="rank-badge" id="rank-badge"></div>
+    <p class="certificate-note" id="cert-msg"></p>
+    <div style="margin-top:20px;display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
+      <button class="btn btn-primary"   onclick="restartGame()">🔄 Jugar de Nuevo</button>
+      <button class="btn btn-secondary" onclick="printCert()">🖨️ Imprimir Certificado</button>
+      <button class="btn btn-ghost btn-sm" onclick="doSignOut()">🚪 Cerrar sesión</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: CLASIFICATORIAS
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-ranking" class="screen hidden" style="align-items:flex-start;">
+  <div class="ranking-screen">
+    <div class="ranking-header">
+      <div>
+        <div class="ranking-title">🏆 Clasificatorias</div>
+        <div style="font-size:.9rem;color:var(--gray);margin-top:2px;">Ranking de estudiantes por mundo y global</div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button class="btn btn-sm btn-ghost" onclick="loadRanking()">🔄 Actualizar</button>
+        <button class="btn btn-sm btn-secondary" onclick="goToMap()">🗺️ Volver al Mapa</button>
+      </div>
+    </div>
+    <div class="ranking-tabs" id="ranking-tabs">
+      <button class="ranking-tab active" onclick="showRankingTab(0)">🌍 Global</button>
+      <button class="ranking-tab" onclick="showRankingTab(1)">🔺 Mundo 1</button>
+      <button class="ranking-tab" onclick="showRankingTab(2)">📐 Mundo 2</button>
+      <button class="ranking-tab" onclick="showRankingTab(3)">🔷 Mundo 3</button>
+      <button class="ranking-tab" onclick="showRankingTab(4)">🌟 Mundo 4</button>
+    </div>
+    <div class="ranking-table-wrap">
+      <div id="ranking-loading" style="text-align:center;padding:32px;color:var(--gray);">Cargando ranking…</div>
+      <table class="ranking-table hidden" id="ranking-table">
+        <thead id="ranking-thead"></thead>
+        <tbody id="ranking-tbody"></tbody>
+      </table>
+      <div id="ranking-empty" class="ranking-empty hidden">🎮 Aún no hay jugadores en este ranking.</div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     PANTALLA: PANEL DOCENTE / ADMIN
+     ══════════════════════════════════════════════════════ -->
+<div id="screen-admin" class="screen hidden" style="align-items:flex-start;">
+  <div class="admin-screen">
+    <div class="admin-header">
+      <div>
+        <div class="admin-title">📊 Panel Docente</div>
+        <div class="admin-subtitle">TriangleMaster – Vista de Progreso Estudiantil</div>
+      </div>
+      <div class="admin-actions">
+        <button class="btn btn-sm btn-ghost"   onclick="loadAdminPanel()">🔄 Actualizar</button>
+        <button class="btn btn-sm btn-danger"  onclick="confirmDeleteAll()">🗑️ Borrar todos</button>
+        <button class="btn btn-sm btn-ghost"   onclick="doSignOut()">🚪 Salir</button>
+      </div>
+    </div>
+
+    <div class="stats-strip" id="admin-stats-strip">
+      <div class="stat-pill"><span class="num" id="stat-total-users">–</span><span class="lbl">Estudiantes</span></div>
+      <div class="stat-pill"><span class="num" id="stat-completed">–</span><span class="lbl">Juego completo</span></div>
+      <div class="stat-pill"><span class="num" id="stat-avg-score">–</span><span class="lbl">Puntaje promedio</span></div>
+      <div class="stat-pill"><span class="num" id="stat-avg-pct">–</span><span class="lbl">Aciertos promedio</span></div>
+    </div>
+
+    <div class="users-table-wrap">
+      <div id="admin-loading" style="text-align:center;padding:32px;color:var(--gray);">Cargando datos…</div>
+      <table class="users-table hidden" id="users-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Estudiante</th>
+            <th>Mundos</th>
+            <th>Puntaje</th>
+            <th>Aciertos</th>
+            <th>Estrellas</th>
+            <th>Estado</th>
+            <th>Acción</th>
+          </tr>
+        </thead>
+        <tbody id="users-tbody"></tbody>
+      </table>
+      <div id="admin-empty" class="empty-admin hidden">
+        🎓 No hay estudiantes registrados aún.
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: SALIR DEL JUEGO -->
+<div id="modal-exit" class="modal-overlay hidden" onclick="closeExitModal(event)">
+  <div class="modal-box">
+    <div class="modal-icon">⚠️</div>
+    <div class="modal-title">¿Seguro que quieres salir?</div>
+    <p class="modal-msg">Si regresas al mapa, <strong>perderás el progreso de esta sesión</strong> en este mundo.</p>
+    <div class="modal-actions">
+      <button class="btn btn-danger"    onclick="forceGoToMap()">Sí, salir 🚪</button>
+      <button class="btn btn-secondary" onclick="closeExitModal()">Seguir jugando 🎮</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: ELIMINAR USUARIO -->
+<div id="modal-del-user" class="modal-overlay hidden" onclick="closeModal('modal-del-user',event)">
+  <div class="modal-box">
+    <div class="modal-icon">🗑️</div>
+    <div class="modal-title">Eliminar estudiante</div>
+    <p class="modal-msg" id="del-user-msg">¿Eliminar a este estudiante y todos sus datos?</p>
+    <div class="modal-actions">
+      <button class="btn btn-danger"    id="btn-confirm-del-user">Sí, eliminar</button>
+      <button class="btn btn-ghost"     onclick="closeModal('modal-del-user')">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: BORRAR TODOS -->
+<div id="modal-del-all" class="modal-overlay hidden" onclick="closeModal('modal-del-all',event)">
+  <div class="modal-box">
+    <div class="modal-icon">⚠️</div>
+    <div class="modal-title">Borrar TODOS los usuarios</div>
+    <p class="modal-msg">Esta acción eliminará <strong>todos los estudiantes</strong> y sus datos de progreso. <br>¡No se puede deshacer!</p>
+    <div class="modal-actions">
+      <button class="btn btn-danger" onclick="execDeleteAll()">Sí, borrar todo</button>
+      <button class="btn btn-ghost"  onclick="closeModal('modal-del-all')">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<!-- AVATAR CORNER -->
+<div class="avatar-corner" id="avatar-corner" style="display:flex;">
+  <div class="avatar-bubble show" id="avatar-bubble">¡Hola! Soy el Lic. Jiménez Cantillo 👨‍🏫</div>
+  <div class="av-fig">
+    <div class="av-arm l"></div><div class="av-arm r"></div>
+    <div class="av-sleeve l"></div><div class="av-sleeve r"></div>
+    <div class="av-shirt"><div class="av-shirt-neck"></div></div>
+    <div class="av-neck"></div>
+    <div class="av-ear l"></div><div class="av-ear r"></div>
+    <div class="av-head">
+      <div class="av-hair"></div>
+      <div class="av-fade-l"></div><div class="av-fade-r"></div>
+      <div class="av-brow l"></div><div class="av-brow r"></div>
+      <div class="av-eye l">
+        <div class="av-iris"><div class="av-pupil"><div class="av-shine"></div></div></div>
+        <div class="av-eyelid"></div>
+      </div>
+      <div class="av-eye r">
+        <div class="av-iris"><div class="av-pupil"><div class="av-shine"></div></div></div>
+        <div class="av-eyelid"></div>
+      </div>
+      <div class="av-nose"></div><div class="av-mustache"></div>
+      <div class="av-beard"></div><div class="av-beard-center"></div>
+      <div class="av-mouth"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ══════════════════════════════════════════════════════
+   QUESTION BANK
+   ══════════════════════════════════════════════════════ */
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length-1; i>0; i--) {
+    const j = Math.floor(Math.random()*(i+1));
+    [a[i],a[j]] = [a[j],a[i]];
+  }
+  return a;
+}
+
+const WORLDS = [
+  {
+    id:1, name:"Conceptos Básicos", icon:"📐",
+    desc:"Lados, ángulos, propiedades fundamentales",
+    color:"rgba(247,201,72,0.08)", shadow:"rgba(247,201,72,0.3)",
+    border:"rgba(247,201,72,0.5)", solid:"#f7c948",
+    questions: shuffle([
+      {q:"¿Cuántos lados tiene un triángulo?", opts:["2 lados","3 lados","4 lados","5 lados"], ans:1, exp:"Un triángulo tiene exactamente 3 lados y 3 vértices."},
+      {q:"¿Cuánto suman los ángulos interiores de todo triángulo?", opts:["90°","180°","270°","360°"], ans:1, exp:"La suma de los ángulos interiores de cualquier triángulo siempre es 180°."},
+      {q:"En un triángulo, dos ángulos miden 60° y 70°. ¿Cuánto mide el tercer ángulo?", opts:["40°","50°","60°","70°"], ans:1, exp:"180° − 60° − 70° = 50°."},
+      {q:"¿Cuántos ángulos tiene un triángulo?", opts:["2 ángulos","3 ángulos","4 ángulos","6 ángulos"], ans:1, exp:"Un triángulo siempre tiene 3 ángulos interiores."},
+      {q:"Si un triángulo tiene ángulos de 90° y 45°, ¿cuánto mide el tercero?", opts:["30°","45°","60°","90°"], ans:1, exp:"180° − 90° − 45° = 45°. ¡Es un triángulo isósceles rectángulo!"},
+      {q:"¿Cuál es la condición para que tres segmentos formen un triángulo?", opts:["La suma de dos lados debe ser igual al tercero","La suma de dos lados debe ser mayor al tercero","Los tres lados deben medir lo mismo","Un lado debe ser el doble del otro"], ans:1, exp:"Desigualdad triangular: la suma de cualquier par de lados debe ser mayor al lado restante."},
+      {q:"Lados de 3 cm, 4 cm y 5 cm, ¿forman un triángulo?", opts:["No, porque ningún lado es igual","Sí, porque 3+4>5, 3+5>4 y 4+5>3","No, porque la suma no es 180","Sí, solo si hay un ángulo de 90°"], ans:1, exp:"3+4=7>5 ✓, 3+5=8>4 ✓, 4+5=9>3 ✓. ¡Se cumple la desigualdad triangular!"},
+      {q:"¿Forman un triángulo lados de 1 cm, 2 cm y 10 cm?", opts:["Sí, siempre que sean 3 lados","No, porque 1+2=3 no es mayor que 10","Sí, si el ángulo es recto","No se puede saber"], ans:1, exp:"1+2=3, que NO es mayor que 10. ¡No cumple la desigualdad triangular!"},
+      {q:"En un triángulo un ángulo mide 110° y otro 30°. ¿Cuánto mide el tercero?", opts:["20°","30°","40°","50°"], ans:2, exp:"180° − 110° − 30° = 40°."},
+      {q:"¿Puede existir un triángulo con ángulos de 100°, 90° y 10°?", opts:["Sí, porque hay un ángulo de 90°","No, porque suman 200°, no 180°","Sí, cualquier tres ángulos forman uno","Solo si los lados son muy grandes"], ans:1, exp:"100°+90°+10° = 200° ≠ 180°. ¡No es posible!"},
+      {q:"¿Cuántos vértices tiene un triángulo?", opts:["2","3","4","6"], ans:1, exp:"Un triángulo tiene 3 vértices, donde se unen los lados."},
+      {q:"¿Qué ocurre si en un triángulo un ángulo mide 180°?", opts:["Es un triángulo plano","Los otros dos miden 0° y no forma triángulo real","Es un triángulo muy obtuso","Es posible si los lados son largos"], ans:1, exp:"Si un ángulo mide 180°, los otros suman 0°, los puntos son colineales y NO forman un triángulo."}
+    ])
+  },
+  {
+    id:2, name:"Clasificación por Lados", icon:"📏",
+    desc:"Equilátero, isósceles y escaleno",
+    color:"rgba(78,205,196,0.08)", shadow:"rgba(78,205,196,0.3)",
+    border:"rgba(78,205,196,0.5)", solid:"#4ecdc4",
+    questions: shuffle([
+      {q:"¿Cómo se llama un triángulo con los 3 lados iguales?", opts:["Isósceles","Escaleno","Equilátero","Rectángulo"], ans:2, exp:"El triángulo EQUILÁTERO tiene sus 3 lados iguales y sus 3 ángulos iguales (60° cada uno)."},
+      {q:"Un triángulo tiene lados de 5 cm, 5 cm y 8 cm. ¿Cómo se clasifica por sus lados?", opts:["Equilátero","Isósceles","Escaleno","Rectángulo"], ans:1, exp:"ISÓSCELES: tiene exactamente 2 lados iguales (5 cm y 5 cm)."},
+      {q:"Un triángulo con lados de 3 cm, 5 cm y 7 cm se llama:", opts:["Equilátero","Isósceles","Escaleno","Acutángulo"], ans:2, exp:"ESCALENO: todos sus lados son diferentes (3 ≠ 5 ≠ 7)."},
+      {q:"¿Cuántos lados iguales tiene un triángulo equilátero?", opts:["0 lados iguales","1 lado igual","2 lados iguales","3 lados iguales"], ans:3, exp:"El equilátero tiene sus 3 lados iguales."},
+      {q:"¿Qué caracteriza a un triángulo isósceles?", opts:["Los 3 lados son diferentes","Los 3 lados son iguales","Exactamente 2 lados son iguales","Tiene un ángulo de 90°"], ans:2, exp:"El ISÓSCELES tiene exactamente 2 lados iguales (y los ángulos opuestos a esos lados también son iguales)."},
+      {q:"¿Cuántos lados iguales tiene un triángulo escaleno?", opts:["3 lados iguales","2 lados iguales","1 lado igual","Ningún lado igual"], ans:3, exp:"El ESCALENO tiene todos sus lados diferentes: ningún par de lados tiene la misma medida."},
+      {q:"Triángulo con lados 7 cm, 7 cm y 7 cm. ¿Cómo se clasifica?", opts:["Isósceles","Escaleno","Equilátero","Acutángulo"], ans:2, exp:"Al tener los 3 lados iguales es EQUILÁTERO."},
+      {q:"¿Puede un equilátero ser considerado isósceles?", opts:["No, son tipos opuestos","Sí, porque tiene al menos 2 lados iguales","Solo en algunos casos","Solo en geometría avanzada"], ans:1, exp:"¡Sí! El equilátero cumple la condición del isósceles (2 lados iguales), pero es aún más especial."}
+    ])
+  },
+  {
+    id:3, name:"Clasificación por Ángulos", icon:"📐",
+    desc:"Acutángulo, rectángulo y obtusángulo",
+    color:"rgba(255,107,107,0.08)", shadow:"rgba(255,107,107,0.3)",
+    border:"rgba(255,107,107,0.5)", solid:"#ff6b6b",
+    questions: shuffle([
+      {q:"¿Cómo se llama el triángulo que tiene un ángulo de exactamente 90°?", opts:["Acutángulo","Rectángulo","Obtusángulo","Equilátero"], ans:1, exp:"El triángulo RECTÁNGULO tiene un ángulo recto (90°)."},
+      {q:"Un triángulo con ángulos de 60°, 70° y 50°. ¿Cómo se clasifica por ángulos?", opts:["Rectángulo","Obtusángulo","Acutángulo","Isósceles"], ans:2, exp:"ACUTÁNGULO: los 3 ángulos son agudos (menores a 90°)."},
+      {q:"¿Qué tipo de triángulo tiene un ángulo mayor a 90°?", opts:["Acutángulo","Rectángulo","Obtusángulo","Equilátero"], ans:2, exp:"El OBTUSÁNGULO tiene un ángulo obtuso (mayor a 90° y menor a 180°)."},
+      {q:"Un triángulo tiene ángulos de 120°, 30° y 30°. ¿Cómo se llama?", opts:["Acutángulo","Rectángulo","Obtusángulo","Escaleno"], ans:2, exp:"OBTUSÁNGULO porque el ángulo de 120° es mayor a 90°."},
+      {q:"¿Cuántos ángulos obtusos puede tener un triángulo?", opts:["Ninguno","Solo 1","Exactamente 2","Hasta 3"], ans:1, exp:"Solo puede tener UN ángulo obtuso, porque si hubiera dos, la suma ya superaría los 180°."},
+      {q:"El triángulo con ángulos de 45°, 45° y 90° se clasifica como:", opts:["Acutángulo","Rectángulo","Obtusángulo","Equilátero"], ans:1, exp:"RECTÁNGULO porque tiene exactamente un ángulo de 90°."},
+      {q:"¿Puede un triángulo equilátero ser rectángulo?", opts:["Sí, si un lado es más largo","No, porque sus ángulos miden 60° (ninguno es 90°)","Sí, en geometría especial","Solo si tiene un vértice en 0°"], ans:1, exp:"No. El equilátero siempre tiene ángulos de 60°."},
+      {q:"¿Cuántos ángulos rectos puede tener un triángulo?", opts:["Ninguno","Solo 1","Exactamente 2","Hasta 3"], ans:1, exp:"Solo puede tener UN ángulo de 90°."},
+      {q:"Triángulo con ángulos 80°, 60° y 40°. ¿Cómo se clasifica?", opts:["Obtusángulo","Rectángulo","Acutángulo","Isósceles"], ans:2, exp:"ACUTÁNGULO: todos sus ángulos son menores a 90°."},
+      {q:"¿Qué tipo de ángulos tienen TODOS los triángulos acutángulos?", opts:["Al menos un ángulo de 90°","Todos los ángulos menores a 90°","Al menos un ángulo mayor a 90°","Un ángulo igual a 180°"], ans:1, exp:"En un ACUTÁNGULO todos los ángulos son agudos (menores a 90°)."},
+      {q:"Un triángulo rectángulo tiene ángulos de 90° y 35°. ¿Cuánto mide el tercer ángulo?", opts:["35°","45°","55°","65°"], ans:2, exp:"180° − 90° − 35° = 55°."},
+      {q:"¿Cuál de estos conjuntos de ángulos corresponde a un triángulo obtusángulo?", opts:["60°,60°,60°","90°,45°,45°","110°,40°,30°","80°,60°,40°"], ans:2, exp:"110°,40°,30° → el ángulo de 110° es obtuso (>90°)."}
+    ])
+  },
+  {
+    id:4, name:"¡Desafío Final!", icon:"🏆",
+    desc:"Todo combinado: lados, ángulos y propiedades",
+    color:"rgba(167,139,250,0.08)", shadow:"rgba(167,139,250,0.3)",
+    border:"rgba(167,139,250,0.5)", solid:"#a78bfa",
+    questions: shuffle([
+      {q:"Un triángulo con lados iguales y ángulos de 60° se clasifica como:", opts:["Isósceles y acutángulo","Equilátero y acutángulo","Escaleno y obtusángulo","Equilátero y rectángulo"], ans:1, exp:"EQUILÁTERO (3 lados iguales) y ACUTÁNGULO (todos los ángulos menores a 90°, exactamente 60°)."},
+      {q:"¿Cómo se clasifica un triángulo con ángulos 90°, 45°, 45° y dos lados iguales?", opts:["Equilátero y rectángulo","Isósceles y rectángulo","Escaleno y acutángulo","Isósceles y obtusángulo"], ans:1, exp:"ISÓSCELES (2 lados iguales) y RECTÁNGULO (tiene un ángulo de 90°)."},
+      {q:"¿Puede un triángulo ser escaleno y rectángulo a la vez?", opts:["No, son conceptos opuestos","Sí, como el triángulo 3-4-5","Solo si los lados son enteros","No, el rectángulo siempre es isósceles"], ans:1, exp:"¡Sí! El triángulo 3-4-5 es ESCALENO y RECTÁNGULO."},
+      {q:"Lados de 5, 12 y 13. Sabiendo que 5²+12²=13², ¿cómo se clasifica?", opts:["Equilátero y acutángulo","Isósceles y rectángulo","Escaleno y rectángulo","Escaleno y obtusángulo"], ans:2, exp:"ESCALENO (5≠12≠13) y RECTÁNGULO (cumple el Teorema de Pitágoras)."},
+      {q:"¿Cuántos tipos de clasificación simultánea puede tener un triángulo?", opts:["Solo uno: por lados O por ángulos","Dos: uno por lados y uno por ángulos","Tres como máximo","No se puede clasificar de dos maneras"], ans:1, exp:"Siempre tiene 2 clasificaciones: una por lados y otra por ángulos."},
+      {q:"¿Puede existir un triángulo equilátero y obtusángulo?", opts:["Sí, si los lados son muy largos","No, porque el equilátero tiene ángulos de 60° (todos agudos)","Sí, en geometría no euclidiana","Solo si tiene un ángulo de 91°"], ans:1, exp:"Imposible. El equilátero siempre tiene ángulos de 60°."},
+      {q:"Un triángulo isósceles rectángulo tiene un ángulo de 90°. ¿Cuánto miden los otros dos?", opts:["30° y 60°","45° y 45°","60° y 30°","40° y 50°"], ans:1, exp:"Los dos ángulos iguales suman: 180°−90°=90°, dividido entre 2 = 45° cada uno."},
+      {q:"Ángulos de 120°, 30° y 30°. Dos lados iguales. ¿Clasificación completa?", opts:["Escaleno y acutángulo","Isósceles y obtusángulo","Equilátero y acutángulo","Isósceles y rectángulo"], ans:1, exp:"ISÓSCELES (dos ángulos iguales de 30°) y OBTUSÁNGULO (120° > 90°)."},
+      {q:"¿Cuál afirmación es FALSA sobre los triángulos?", opts:["Un equilátero es siempre acutángulo","Un escaleno puede ser rectángulo","Un triángulo puede tener dos ángulos obtusos","Un isósceles puede ser acutángulo"], ans:2, exp:"FALSA: no puede haber dos ángulos obtusos. Sumarían más de 180°."},
+      {q:"Los lados 6, 8 y 10 forman un triángulo. ¿Se cumple la desigualdad triangular?", opts:["No, porque 6+8 no es mayor que 10","Sí, 6+8=14>10; 6+10=16>8; 8+10=18>6","Solo si hay un ángulo recto","No se puede determinar"], ans:1, exp:"Sí: 6+8=14>10 ✓, 6+10=16>8 ✓, 8+10=18>6 ✓. Además es rectángulo."},
+      {q:"Clasifica completamente: triángulo con lados 7, 7, 7 cm.", opts:["Isósceles y acutángulo","Equilátero y acutángulo","Isósceles y rectángulo","Escaleno y acutángulo"], ans:1, exp:"EQUILÁTERO (los 3 lados iguales) y ACUTÁNGULO (sus 3 ángulos son 60°)."},
+      {q:"¿Cuál de estos NO puede ser una clasificación válida de un triángulo?", opts:["Isósceles y acutángulo","Escaleno y obtusángulo","Equilátero y rectángulo","Isósceles y rectángulo"], ans:2, exp:"Equilátero y rectángulo es IMPOSIBLE: el equilátero tiene 3 ángulos de 60°, ninguno es 90°."}
+    ])
+  }
+];
+
+function getWorldQuestions(world) { return shuffle([...world.questions]).slice(0,8); }
+
+/* ══════════════════════════════════════════════════════
+   GAME STATE
+   ══════════════════════════════════════════════════════ */
+let state = {
+  playerName: '',
+  currentWorld: 0,
+  worldUnlocked:  [true,false,false,false],
+  worldCompleted: [false,false,false,false],
+  worldScores:    [0,0,0,0],
+  worldCorrect:   [0,0,0,0],
+  worldWrong:     [0,0,0,0],
+  worldStars:     [0,0,0,0],
+  lives: 3, score: 0, questionIndex: 0,
+  questions: [], correctCount: 0, wrongCount: 0,
+  answered: false, timerInterval: null, timerSeconds: 30,
+};
+
+function resetState() {
+  clearTimer();
+  Object.assign(state, {
+    playerName: '',
+    currentWorld: 0,
+    worldUnlocked:  [true,false,false,false],
+    worldCompleted: [false,false,false,false],
+    worldScores:    [0,0,0,0],
+    worldCorrect:   [0,0,0,0],
+    worldWrong:     [0,0,0,0],
+    worldStars:     [0,0,0,0],
+    lives: 3, score: 0, questionIndex: 0,
+    questions: [], correctCount: 0, wrongCount: 0,
+    answered: false, timerInterval: null, timerSeconds: 30,
+  });
+}
+
+function stateToSave() {
+  return {
+    playerName:     state.playerName,
+    currentWorld:   state.currentWorld,
+    worldUnlocked:  state.worldUnlocked,
+    worldCompleted: state.worldCompleted,
+    worldScores:    state.worldScores,
+    worldCorrect:   state.worldCorrect,
+    worldWrong:     state.worldWrong,
+    worldStars:     state.worldStars,
+    lastSaved:      Date.now(),
+  };
+}
+
+async function persistProgress() {
+  const user = window._currentUser;
+  if (!user || user.isAdmin) return;
+  try {
+    await window._FB.saveProgress(user.uid, stateToSave());
+    showSaveIndicator();
+  } catch(e) { console.warn('Save failed:', e); }
+}
+
+function showSaveIndicator() {
+  const el = document.getElementById('save-indicator');
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2000);
+}
+
+/* ══════════════════════════════════════════════════════
+   AUTH FUNCTIONS
+   ══════════════════════════════════════════════════════ */
+function setAuthMsg(id, msg, type) {
+  const el = document.getElementById(id);
+  el.textContent = msg;
+  el.className = 'auth-msg ' + (type || '');
+}
+
+async function doLogin() {
+  const username = document.getElementById('login-username').value.trim();
+  if (!username) { setAuthMsg('login-msg','Escribe tu nombre para entrar.','error'); return; }
+  if (username.length < 2) { setAuthMsg('login-msg','El nombre debe tener al menos 2 caracteres.','error'); return; }
+  const btn = document.getElementById('btn-login');
+  btn.classList.add('btn-loading'); btn.textContent = 'Entrando…';
+  try {
+    let user;
+    // Intentar login; si no existe, registrar automáticamente
+    try {
+      user = window._FB._authLogin(username);
+    } catch(e) {
+      if (e.code === 'auth/user-not-found') {
+        user = window._FB._authRegister(username);
+        await window._FB.saveUserMeta(user.uid, username);
+      } else { throw e; }
+    }
+    window._currentUser = user;
+    localStorage.setItem('tm_session', JSON.stringify(user));
+    if (user.isAdmin) {
+      showScreen('admin');
+      loadAdminPanel();
+    } else {
+      resetState();
+      const saved = await window._FB.loadProgress(user.uid);
+      if (saved) { Object.assign(state, saved); state.timerInterval = null; }
+      state.playerName = user.displayName;
+      goToMap();
+    }
+  } catch(e) {
+    btn.classList.remove('btn-loading'); btn.textContent = 'Entrar al juego 🚀';
+    setAuthMsg('login-msg', friendlyError(e.code), 'error');
+  }
+}
+
+async function doSignOut() {
+  clearTimer();
+  const btn = document.getElementById('btn-login');
+  btn.classList.remove('btn-loading');
+  btn.textContent = 'Entrar al juego 🚀';
+  document.getElementById('login-msg').textContent = '';
+  document.getElementById('login-username').value = '';
+  await window._FB.signOut();
+}
+
+function friendlyError(code) {
+  const map = {
+    'auth/reserved-username': 'Ese nombre no está disponible.',
+  };
+  return map[code] || 'Error inesperado. Intenta con otro nombre.';
+}
+
+/* ══════════════════════════════════════════════════════
+   SCREENS
+   ══════════════════════════════════════════════════════ */
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.add('hidden'));
+  document.getElementById('screen-'+id).classList.remove('hidden');
+  const corner = document.getElementById('avatar-corner');
+  if (id === 'map') { corner.style.display='flex'; showAvatarFor('map'); }
+  else if (id === 'auth') { corner.style.display='flex'; showAvatarFor('auth'); }
+  else { corner.style.display='none'; clearInterval(_avTimer); }
+}
+
+/* ══════════════════════════════════════════════════════
+   MAP
+   ══════════════════════════════════════════════════════ */
+function goToMap() {
+  clearTimer();
+  renderMap();
+  showScreen('map');
+}
+
+function renderMap() {
+  document.getElementById('map-player-name').textContent = state.playerName;
+  document.getElementById('map-total-score').textContent = state.worldScores.reduce((a,b)=>a+b,0);
+  const grid = document.getElementById('worlds-grid');
+  grid.innerHTML = '';
+  WORLDS.forEach((w,i) => {
+    const card = document.createElement('div');
+    card.className = 'world-card '+(state.worldUnlocked[i]?'unlocked':'locked')+(state.worldCompleted[i]?' completed':'');
+    card.style.setProperty('--world-color', w.color);
+    card.style.setProperty('--world-shadow', w.shadow);
+    card.style.setProperty('--world-border', w.border);
+    const stars = state.worldStars[i] ? '⭐'.repeat(state.worldStars[i])+'☆'.repeat(3-state.worldStars[i]) : '☆☆☆';
+    if (state.worldUnlocked[i]) {
+      card.onclick = () => startWorld(i);
+      card.innerHTML = `
+        <span class="world-icon">${w.icon}</span>
+        <div class="world-num">Mundo ${w.id}</div>
+        <div class="world-name" style="color:${w.solid}">${w.name}</div>
+        <div class="world-desc">${w.desc}</div>
+        <div class="world-stars">${stars}</div>
+        ${state.worldCompleted[i]?'<div style="font-size:.75rem;color:var(--green);margin-top:6px;">✅ Completado ('+state.worldScores[i]+' pts)</div>':''}`;
+    } else {
+      card.innerHTML = `
+        <span class="lock-icon">🔒</span>
+        <div class="world-num">Mundo ${w.id}</div>
+        <div class="world-name">${w.name}</div>
+        <div class="world-desc">Completa el mundo anterior para desbloquear</div>`;
+    }
+    grid.appendChild(card);
+  });
+  const prog = document.getElementById('map-progress');
+  prog.innerHTML = '';
+  WORLDS.forEach((_,i) => {
+    const dot = document.createElement('div');
+    dot.className = 'wp-dot'+(state.worldCompleted[i]?' done':(state.worldUnlocked[i]&&!state.worldCompleted[i]?' active':''));
+    prog.appendChild(dot);
+  });
+}
+
+/* ══════════════════════════════════════════════════════
+   GAME
+   ══════════════════════════════════════════════════════ */
+function startWorld(worldIndex) {
+  state.currentWorld = worldIndex;
+  state.lives = 3; state.score = 0; state.questionIndex = 0;
+  state.correctCount = 0; state.wrongCount = 0;
+  state.questions = getWorldQuestions(WORLDS[worldIndex]);
+  const w = WORLDS[worldIndex];
+  document.getElementById('game-world-badge').textContent = `${w.icon} Mundo ${w.id}: ${w.name}`;
+  document.getElementById('game-world-badge').style.background = w.solid;
+  document.getElementById('game-world-badge').style.color = '#111';
+  showScreen('game');
+  renderQuestion();
+}
+
+function retryWorld() { startWorld(state.currentWorld); }
+
+function renderQuestion() {
+  clearTimer();
+  state.answered = false;
+  const q = state.questions[state.questionIndex];
+  document.getElementById('game-q-counter').textContent = `Pregunta ${state.questionIndex+1}/8`;
+  document.getElementById('game-score').textContent = state.score;
+  document.getElementById('feedback-area').innerHTML = '';
+  document.getElementById('next-btn-area').innerHTML = '';
+  const livesBar = document.getElementById('lives-bar');
+  livesBar.innerHTML = '<span class="lives-label">❤️ Vidas:</span>';
+  for (let i=0; i<3; i++) {
+    const h = document.createElement('span');
+    h.className = 'heart'+(i>=state.lives?' lost':'');
+    h.textContent = i<state.lives ? '❤️' : '🖤';
+    livesBar.appendChild(h);
+  }
+  document.getElementById('question-text').textContent = q.q;
+  document.getElementById('question-svg').innerHTML = '';
+  const grid = document.getElementById('options-grid');
+  grid.innerHTML = '';
+  const letters = ['A','B','C','D'];
+  q.opts.forEach((opt,idx) => {
+    const btn = document.createElement('button');
+    btn.className = 'option-btn';
+    btn.innerHTML = `<strong>${letters[idx]})</strong> ${opt}`;
+    btn.onclick = () => selectAnswer(idx);
+    grid.appendChild(btn);
+  });
+  const card = document.getElementById('question-card');
+  card.style.animation = 'none'; card.offsetHeight; card.style.animation = 'slideIn .4s ease-out';
+  startTimer();
+}
+
+/* ─── timer ─── */
+function startTimer() {
+  state.timerSeconds = 30;
+  updateTimerUI();
+  state.timerInterval = setInterval(() => {
+    state.timerSeconds--;
+    updateTimerUI();
+    if (state.timerSeconds <= 0) { clearTimer(); if (!state.answered) timeOut(); }
+  }, 1000);
+}
+function updateTimerUI() {
+  const pct = (state.timerSeconds/30)*100;
+  const bar = document.getElementById('timer-bar');
+  const txt = document.getElementById('timer-text');
+  bar.style.width = pct+'%';
+  if (state.timerSeconds <= 10) {
+    bar.classList.add('warning'); txt.classList.add('warning');
+    txt.textContent = `⏱ ¡${state.timerSeconds}s!`;
+  } else {
+    bar.classList.remove('warning'); txt.classList.remove('warning');
+    txt.textContent = `⏱ ${state.timerSeconds}s`;
+  }
+}
+function clearTimer() {
+  if (state.timerInterval) { clearInterval(state.timerInterval); state.timerInterval = null; }
+}
+function timeOut() {
+  state.answered = true;
+  const q = state.questions[state.questionIndex];
+  document.querySelectorAll('.option-btn').forEach((b,i) => { b.disabled=true; if(i===q.ans) b.classList.add('correct'); });
+  showFeedback(false,'⏰ ¡Se acabó el tiempo!', q.exp);
+  loseLife();
+}
+
+/* ─── answer ─── */
+function selectAnswer(idx) {
+  if (state.answered) return;
+  state.answered = true; clearTimer();
+  const q = state.questions[state.questionIndex];
+  document.querySelectorAll('.option-btn').forEach((b,i) => {
+    b.disabled=true;
+    if (i===q.ans) b.classList.add('correct');
+    else if (i===idx && idx!==q.ans) b.classList.add('wrong');
+  });
+  if (idx === q.ans) {
+    state.correctCount++;
+    const points = 100 + Math.floor(state.timerSeconds*1.5);
+    state.score += points;
+    document.getElementById('game-score').textContent = state.score;
+    showFeedback(true, `✅ ¡Correcto! +${points} pts`, q.exp);
+    showNextBtn();
+  } else {
+    state.wrongCount++;
+    showFeedback(false,'❌ Incorrecto', q.exp);
+    loseLife();
+  }
+}
+
+function loseLife() {
+  state.lives--;
+  document.querySelectorAll('.heart').forEach((h,i) => {
+    if (i>=state.lives) { h.classList.add('lost'); h.textContent='🖤'; }
+  });
+  if (state.lives <= 0) {
+    document.getElementById('go-name').textContent = state.playerName;
+    setTimeout(() => showScreen('gameover'), 1800);
+  } else {
+    showNextBtn();
+  }
+}
+
+function showFeedback(correct, msg, exp) {
+  document.getElementById('feedback-area').innerHTML = `
+    <div class="feedback-msg ${correct?'correct-fb':'wrong-fb'}">${msg}</div>
+    <div class="explanation">💡 ${exp}</div>`;
+}
+
+function showNextBtn() {
+  const isLast = state.questionIndex >= 7;
+  document.getElementById('next-btn-area').innerHTML =
+    `<button class="btn btn-secondary" onclick="nextQuestion()">${isLast?'🏁 Ver Resultados':'Siguiente Pregunta ➡️'}</button>`;
+}
+
+function nextQuestion() {
+  state.questionIndex++;
+  if (state.questionIndex >= 8) finishWorld();
+  else renderQuestion();
+}
+
+async function finishWorld() {
+  clearTimer();
+  const w = state.currentWorld;
+  const correct = state.correctCount, wrong = state.wrongCount;
+  const pct = Math.round((correct/8)*100);
+  let stars = 1;
+  if (pct>=75) stars=2;
+  if (pct>=90) stars=3;
+  state.worldCompleted[w] = true;
+  state.worldScores[w] = state.score;
+  state.worldCorrect[w] = correct;
+  state.worldWrong[w] = wrong;
+  state.worldStars[w] = stars;
+  if (w<3) state.worldUnlocked[w+1] = true;
+
+  // ─── GUARDAR EN FIREBASE ───
+  await persistProgress();
+
+  document.getElementById('wc-correct').textContent = correct;
+  document.getElementById('wc-wrong').textContent = wrong;
+  document.getElementById('wc-score').textContent = state.score;
+  document.getElementById('wc-pct').textContent = pct+'%';
+  document.getElementById('wc-stars').textContent = '⭐'.repeat(stars)+'☆'.repeat(3-stars);
+  document.getElementById('wc-icon').textContent = pct>=75?'🎉':'💪';
+  document.getElementById('wc-title').textContent = pct>=75?'¡Mundo Completado!':'¡Mundo Superado!';
+  document.getElementById('wc-msg').textContent = pct>=75
+    ? `¡Excelente, ${state.playerName}! ${w<3?'¡Próximo mundo desbloqueado!':'¡Completaste todos!'}`
+    : `¡Lo lograste, ${state.playerName}! Puedes mejorar volviendo a intentarlo.`;
+  const nextBtn = document.getElementById('wc-next-btn');
+  if (w===3) { nextBtn.textContent='🏆 Ver Resultados Finales'; nextBtn.onclick=showFinalScreen; }
+  else       { nextBtn.textContent='Continuar 🗺️';            nextBtn.onclick=goToMap; }
+  launchConfetti();
+  showScreen('world-complete');
+}
+
+function showFinalScreen() {
+  const totalCorrect = state.worldCorrect.reduce((a,b)=>a+b,0);
+  const pct = Math.round((totalCorrect/32)*100);
+  const totalScore = state.worldScores.reduce((a,b)=>a+b,0);
+  document.getElementById('final-name').textContent = state.playerName;
+  setTimeout(() => {
+    const circ = 2*Math.PI*58;
+    document.getElementById('ring-circle').style.strokeDashoffset = circ - (pct/100)*circ;
+    document.getElementById('ring-pct').textContent = pct+'%';
+  }, 400);
+  document.getElementById('final-stats').innerHTML = `
+    <div class="fstat"><span class="fstat-num" style="color:var(--accent1)">${totalScore}</span><span class="fstat-lbl">Puntaje Total</span></div>
+    <div class="fstat"><span class="fstat-num" style="color:var(--green)">${totalCorrect}</span><span class="fstat-lbl">Correctas</span></div>
+    <div class="fstat"><span class="fstat-num" style="color:var(--accent2)">${32-totalCorrect}</span><span class="fstat-lbl">Incorrectas</span></div>
+    <div class="fstat"><span class="fstat-num" style="color:var(--accent4)">${state.worldStars.reduce((a,b)=>a+b,0)}/12</span><span class="fstat-lbl">Estrellas</span></div>`;
+  let rank, rankColor, certMsg;
+  if (pct>=90)      { rank='🌟 ¡Maestro de los Triángulos!';   rankColor='background:linear-gradient(135deg,#f7c948,#ff9900);color:#111;'; certMsg=`${state.playerName} demostró dominio excepcional con ${pct}% de aciertos. ¡Felicitaciones!`; }
+  else if (pct>=75) { rank='🥇 ¡Experto en Triángulos!';       rankColor='background:linear-gradient(135deg,#6ee7b7,#059669);color:#001;'; certMsg=`${state.playerName} completó exitosamente el juego con ${pct}% de aciertos. ¡Muy bien!`; }
+  else if (pct>=60) { rank='🥈 ¡Triángulo Intermedio!';        rankColor='background:linear-gradient(135deg,#a78bfa,#7c3aed);color:#fff;'; certMsg=`${state.playerName} completó el juego con ${pct}% de aciertos. ¡Sigue practicando!`; }
+  else              { rank='🥉 ¡Aprendiz de Triángulos!';      rankColor='background:linear-gradient(135deg,#60a5fa,#2563eb);color:#fff;'; certMsg=`${state.playerName} completó el recorrido con ${pct}% de aciertos. ¡La práctica hace al maestro!`; }
+  document.getElementById('rank-badge').setAttribute('style', rankColor);
+  document.getElementById('rank-badge').textContent = rank;
+  document.getElementById('cert-msg').textContent = certMsg;
+  launchConfetti(80);
+  showScreen('final');
+}
+
+async function restartGame() {
+  state = {
+    playerName: state.playerName,
+    currentWorld: 0,
+    worldUnlocked: [true,false,false,false],
+    worldCompleted:[false,false,false,false],
+    worldScores:   [0,0,0,0],
+    worldCorrect:  [0,0,0,0],
+    worldWrong:    [0,0,0,0],
+    worldStars:    [0,0,0,0],
+    lives:3, score:0, questionIndex:0, questions:[],
+    correctCount:0, wrongCount:0, answered:false,
+    timerInterval:null, timerSeconds:30,
+  };
+  WORLDS.forEach(w => { w.questions = shuffle(w.questions); });
+  await persistProgress();
+  goToMap();
+}
+
+/* ══════════════════════════════════════════════════════
+   CLASIFICATORIAS / RANKING
+   ══════════════════════════════════════════════════════ */
+let _rankingTab = 0;
+
+function showRanking() {
+  showScreen('ranking');
+  loadRanking();
+}
+
+async function loadRanking() {
+  document.getElementById('ranking-loading').classList.remove('hidden');
+  document.getElementById('ranking-table').classList.add('hidden');
+  document.getElementById('ranking-empty').classList.add('hidden');
+  try {
+    const users = await window._FB.getAllUsers();
+    document.getElementById('ranking-loading').classList.add('hidden');
+    window._rankingUsers = users;
+    showRankingTab(_rankingTab);
+  } catch(e) {
+    document.getElementById('ranking-loading').textContent = '❌ Error al cargar ranking.';
+  }
+}
+
+function showRankingTab(tab) {
+  _rankingTab = tab;
+  document.querySelectorAll('.ranking-tab').forEach((t,i) => t.classList.toggle('active', i===tab));
+  const users = window._rankingUsers || [];
+  const myUid = window._currentUser ? window._currentUser.uid : null;
+
+  let rows, headers;
+  const WORLD_ICONS = ['🔺','📐','🔷','🌟'];
+  const WORLD_NAMES = ['Ángulos Básicos','Triángulos por Lados','Triángulos por Ángulos','Desafío Final'];
+
+  if (tab === 0) {
+    // Global: suma de todos los mundos
+    headers = ['#','Jugador','Mundos','Puntaje Total','Aciertos','Estrellas','Rango'];
+    rows = users.map(u => {
+      const p = u.progress;
+      const totalScore   = p ? (p.worldScores||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0;
+      const totalCorrect = p ? (p.worldCorrect||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0;
+      const worldsDone   = p ? (p.worldCompleted||[]).filter(Boolean).length : 0;
+      const totalStars   = p ? (p.worldStars||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0;
+      const pct          = worldsDone>0 ? Math.round((totalCorrect/(worldsDone*8))*100) : 0;
+      return { uid: u.uid, name: u.displayName||'–', worldsDone, totalScore, totalCorrect, totalStars, pct };
+    }).filter(r => r.totalScore > 0 || r.worldsDone > 0)
+      .sort((a,b) => b.totalScore - a.totalScore || b.pct - a.pct);
+
+    renderRankingTable(headers, rows, myUid, (r, pos) => {
+      const medal = pos===0?'🥇':pos===1?'🥈':pos===2?'🥉':'';
+      const rankClass = pos===0?'rank-1st':pos===1?'rank-2nd':pos===2?'rank-3rd':'';
+      let rango = '';
+      if (r.pct>=90) rango='🌟 Maestro';
+      else if (r.pct>=75) rango='🥇 Experto';
+      else if (r.pct>=60) rango='🥈 Intermedio';
+      else if (r.worldsDone>0) rango='🥉 Aprendiz';
+      return `<td class="rank-pos ${rankClass}">${medal||('#'+(pos+1))}</td>
+        <td><strong>${escHtml(r.name)}</strong></td>
+        <td>${r.worldsDone}/4</td>
+        <td><strong style="color:var(--accent1)">${r.totalScore.toLocaleString()}</strong></td>
+        <td>${r.worldsDone>0?r.pct+'%':'–'}</td>
+        <td style="color:var(--accent1)">${r.totalStars>0?'⭐'.repeat(r.totalStars):'–'}</td>
+        <td style="font-size:.8rem">${rango}</td>`;
+    });
+
+  } else {
+    // Por mundo (tab 1–4 = mundo 0–3)
+    const w = tab - 1;
+    headers = ['#','Jugador','Puntaje','Correctas','Tiempo','Estrellas'];
+    rows = users.map(u => {
+      const p = u.progress;
+      if (!p || !(p.worldCompleted||[])[w]) return null;
+      const score   = (p.worldScores||[0,0,0,0])[w] || 0;
+      const correct = (p.worldCorrect||[0,0,0,0])[w] || 0;
+      const stars   = (p.worldStars||[0,0,0,0])[w] || 0;
+      const pct     = Math.round((correct/8)*100);
+      return { uid: u.uid, name: u.displayName||'–', score, correct, pct, stars };
+    }).filter(Boolean).sort((a,b) => b.score - a.score || b.pct - a.pct);
+
+    renderRankingTable(headers, rows, myUid, (r, pos) => {
+      const medal = pos===0?'🥇':pos===1?'🥈':pos===2?'🥉':'';
+      const rankClass = pos===0?'rank-1st':pos===1?'rank-2nd':pos===2?'rank-3rd':'';
+      return `<td class="rank-pos ${rankClass}">${medal||('#'+(pos+1))}</td>
+        <td><strong>${escHtml(r.name)}</strong></td>
+        <td><strong style="color:var(--accent1)">${r.score.toLocaleString()}</strong></td>
+        <td>${r.correct}/8 (${r.pct}%)</td>
+        <td>${r.pct>=90?'⚡ Rápido':r.pct>=75?'✅ Bien':'📚 Practicando'}</td>
+        <td style="color:var(--accent1)">${'⭐'.repeat(r.stars)+'☆'.repeat(3-r.stars)}</td>`;
+    });
+  }
+}
+
+function renderRankingTable(headers, rows, myUid, rowFn) {
+  const table = document.getElementById('ranking-table');
+  const empty = document.getElementById('ranking-empty');
+  if (rows.length === 0) {
+    table.classList.add('hidden'); empty.classList.remove('hidden'); return;
+  }
+  empty.classList.add('hidden');
+  document.getElementById('ranking-thead').innerHTML =
+    '<tr>' + headers.map(h=>`<th>${h}</th>`).join('') + '</tr>';
+  const tbody = document.getElementById('ranking-tbody');
+  tbody.innerHTML = '';
+  rows.forEach((r, pos) => {
+    const tr = document.createElement('tr');
+    if (r.uid === myUid) tr.classList.add('rank-me');
+    tr.innerHTML = rowFn(r, pos);
+    tbody.appendChild(tr);
+  });
+  table.classList.remove('hidden');
+}
+
+/* ══════════════════════════════════════════════════════
+   ADMIN PANEL
+   ══════════════════════════════════════════════════════ */
+async function loadAdminPanel() {
+  document.getElementById('admin-loading').classList.remove('hidden');
+  document.getElementById('users-table').classList.add('hidden');
+  document.getElementById('admin-empty').classList.add('hidden');
+  try {
+    const users = await window._FB.getAllUsers();
+    document.getElementById('admin-loading').classList.add('hidden');
+    if (users.length === 0) {
+      document.getElementById('admin-empty').classList.remove('hidden');
+      document.getElementById('stat-total-users').textContent = '0';
+      document.getElementById('stat-completed').textContent = '0';
+      document.getElementById('stat-avg-score').textContent = '–';
+      document.getElementById('stat-avg-pct').textContent = '–';
+      return;
+    }
+    // Stats strip
+    const completed = users.filter(u => u.progress && u.progress.worldCompleted && u.progress.worldCompleted.every(Boolean)).length;
+    const scores = users.map(u => u.progress ? (u.progress.worldScores||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0);
+    const avgScore = Math.round(scores.reduce((a,b)=>a+b,0)/users.length);
+    const pcts = users.map(u => {
+      if (!u.progress) return 0;
+      const c = (u.progress.worldCorrect||[0,0,0,0]).reduce((a,b)=>a+b,0);
+      const worlds = (u.progress.worldCompleted||[]).filter(Boolean).length;
+      return worlds>0 ? Math.round((c/(worlds*8))*100) : 0;
+    });
+    const avgPct = Math.round(pcts.reduce((a,b)=>a+b,0)/users.length);
+    document.getElementById('stat-total-users').textContent = users.length;
+    document.getElementById('stat-completed').textContent = completed;
+    document.getElementById('stat-avg-score').textContent = avgScore.toLocaleString();
+    document.getElementById('stat-avg-pct').textContent = avgPct+'%';
+
+    // Table
+    const tbody = document.getElementById('users-tbody');
+    tbody.innerHTML = '';
+    users.sort((a,b) => {
+      const sa = a.progress?(a.progress.worldScores||[0,0,0,0]).reduce((x,y)=>x+y,0):0;
+      const sb = b.progress?(b.progress.worldScores||[0,0,0,0]).reduce((x,y)=>x+y,0):0;
+      return sb-sa;
+    });
+    users.forEach((u,i) => {
+      const p = u.progress;
+      const totalScore = p ? (p.worldScores||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0;
+      const totalCorrect = p ? (p.worldCorrect||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0;
+      const worldsDone = p ? (p.worldCompleted||[]).filter(Boolean).length : 0;
+      const totalStars = p ? (p.worldStars||[0,0,0,0]).reduce((a,b)=>a+b,0) : 0;
+      const pct = worldsDone>0 ? Math.round((totalCorrect/(worldsDone*8))*100) : 0;
+      const allDone = worldsDone===4;
+      const statusTag = allDone
+        ? '<span class="tag tag-done">✅ Completo</span>'
+        : worldsDone>0
+          ? `<span class="tag tag-prog">▶ ${worldsDone}/4 mundos</span>`
+          : '<span class="tag tag-none">⬜ Sin iniciar</span>';
+
+      const progWidth = Math.round((worldsDone/4)*100);
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${i+1}</td>
+        <td><strong>${escHtml(u.displayName||'–')}</strong></td>
+        <td>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="progress-bar-mini"><div class="progress-bar-mini-fill" style="width:${progWidth}%"></div></div>
+            <span style="font-size:.8rem;color:var(--gray);">${worldsDone}/4</span>
+          </div>
+        </td>
+        <td><strong style="color:var(--accent1)">${totalScore.toLocaleString()}</strong></td>
+        <td>${worldsDone>0?pct+'%':'–'}</td>
+        <td class="badge-stars">${totalStars>0?'⭐'.repeat(totalStars):'–'}</td>
+        <td>${statusTag}</td>
+        <td>
+          <button class="btn-del-user" onclick="confirmDeleteUser('${u.uid}','${escHtml(u.displayName||u.username||'Usuario')}')">
+            🗑️ Eliminar
+          </button>
+        </td>`;
+      tbody.appendChild(tr);
+    });
+    document.getElementById('users-table').classList.remove('hidden');
+  } catch(e) {
+    document.getElementById('admin-loading').textContent = '❌ Error al cargar datos: '+e.message;
+  }
+}
+
+function escHtml(str) {
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function confirmDeleteUser(uid, name) {
+  document.getElementById('del-user-msg').innerHTML =
+    `¿Eliminar a <strong>${escHtml(name)}</strong> y todos sus datos de progreso?<br>Esta acción <strong>no se puede deshacer</strong>.`;
+  document.getElementById('btn-confirm-del-user').onclick = async () => {
+    closeModal('modal-del-user');
+    try {
+      await window._FB.deleteUser_data(uid);
+      showToast('✅ Estudiante eliminado.');
+      loadAdminPanel();
+    } catch(e) { showToast('❌ Error: '+e.message); }
+  };
+  document.getElementById('modal-del-user').classList.remove('hidden');
+}
+
+function confirmDeleteAll() {
+  document.getElementById('modal-del-all').classList.remove('hidden');
+}
+
+async function execDeleteAll() {
+  closeModal('modal-del-all');
+  try {
+    await window._FB.deleteAllUsers();
+    showToast('🗑️ Todos los datos eliminados.');
+    loadAdminPanel();
+  } catch(e) { showToast('❌ Error: '+e.message); }
+}
+
+/* ══════════════════════════════════════════════════════
+   MODALS / TOAST
+   ══════════════════════════════════════════════════════ */
+function closeModal(id, e) {
+  if (e && e.target !== document.getElementById(id)) return;
+  document.getElementById(id).classList.add('hidden');
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 3000);
+}
+
+function confirmGoToMap() {
+  clearTimer();
+  document.getElementById('modal-exit').classList.remove('hidden');
+}
+function closeExitModal(e) {
+  if (e && e.target !== document.getElementById('modal-exit')) return;
+  document.getElementById('modal-exit').classList.add('hidden');
+  if (!state.answered) startTimer();
+}
+function forceGoToMap() {
+  document.getElementById('modal-exit').classList.add('hidden');
+  goToMap();
+}
+
+/* ══════════════════════════════════════════════════════
+   CONFETTI
+   ══════════════════════════════════════════════════════ */
+function launchConfetti(count=50) {
+  const container = document.getElementById('confetti-container');
+  const colors = ['#f7c948','#ff6b6b','#4ecdc4','#a78bfa','#6ee7b7','#60a5fa'];
+  for (let i=0; i<count; i++) {
+    setTimeout(() => {
+      const piece = document.createElement('div');
+      piece.className = 'confetti-piece';
+      const color = colors[Math.floor(Math.random()*colors.length)];
+      const left = Math.random()*100, size = 6+Math.random()*10;
+      const dur = 2+Math.random()*3, delay = Math.random()*.5;
+      piece.style.cssText = `left:${left}vw;top:-20px;width:${size}px;height:${size}px;background:${color};border-radius:${Math.random()>.5?'50%':'0%'};animation-duration:${dur}s;animation-delay:${delay}s;`;
+      container.appendChild(piece);
+      setTimeout(() => piece.remove(), (dur+delay)*1000+500);
+    }, i*30);
+  }
+}
+
+/* ══════════════════════════════════════════════════════
+   CERTIFICATE PRINT
+   ══════════════════════════════════════════════════════ */
+function printCert() {
+  const totalCorrect = state.worldCorrect.reduce((a,b)=>a+b,0);
+  const pct = Math.round((totalCorrect/32)*100);
+  const totalScore = state.worldScores.reduce((a,b)=>a+b,0);
+  const today = new Date().toLocaleDateString('es-CO',{year:'numeric',month:'long',day:'numeric'});
+  const win = window.open('','_blank');
+  win.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8">
+    <title>Certificado – ${state.playerName}</title>
+    <link href="https://fonts.googleapis.com/css2?family=Fredoka+One&family=Nunito:wght@400;700&display=swap" rel="stylesheet">
+    <style>body{font-family:'Nunito';background:#fff;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;}
+    .cert{border:6px solid #f7c948;border-radius:24px;padding:48px 56px;max-width:680px;text-align:center;background:#fff;box-shadow:0 0 40px rgba(0,0,0,0.1);}
+    h1{font-family:'Fredoka One';font-size:2.4rem;color:#f9a825;margin:0 0 8px;}.sub{font-size:1rem;color:#888;margin-bottom:24px;}
+    .name{font-family:'Fredoka One';font-size:2.8rem;color:#333;border-bottom:3px solid #f7c948;display:inline-block;padding-bottom:8px;margin:16px 0;}
+    .info{font-size:1.05rem;color:#555;margin:8px 0;}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:24px 0;}
+    .s{background:#f9f3e3;border-radius:12px;padding:14px;}.sn{font-family:'Fredoka One';font-size:1.8rem;color:#f9a825;}.sl{font-size:.8rem;color:#888;}
+    .signature{margin-top:32px;border-top:1px solid #ddd;padding-top:16px;}</style></head><body><div class="cert">
+    <div style="font-size:3rem;margin-bottom:8px;">🏆</div><h1>Certificado de Logro</h1>
+    <p class="sub">TriangleMaster – Aventura Geométrica</p>
+    <p class="info">Se certifica que el/la estudiante</p>
+    <div class="name">${state.playerName}</div>
+    <p class="info">completó exitosamente los <strong>4 mundos</strong> del juego educativo sobre triángulos.</p>
+    <div class="stats">
+      <div class="s"><div class="sn">${pct}%</div><div class="sl">Índice de aciertos</div></div>
+      <div class="s"><div class="sn">${totalCorrect}/32</div><div class="sl">Respuestas correctas</div></div>
+      <div class="s"><div class="sn">${totalScore}</div><div class="sl">Puntaje total</div></div>
+    </div>
+    <p class="info">Temas: conceptos básicos, clasificación por lados y por ángulos.</p>
+    <div class="signature"><p><strong>Prof. Andrés Jiménez</strong><br><span style="color:#888;font-size:.9rem;">Licenciatura en Matemáticas</span></p>
+    <p style="font-size:.85rem;color:#aaa;margin-top:8px;">${today}</p></div>
+    </div></body></html>`);
+  win.document.close(); win.print();
+}
+
+/* ══════════════════════════════════════════════════════
+   AVATAR
+   ══════════════════════════════════════════════════════ */
+const AVATAR_MSGS = {
+  auth: ["¡Hola! Soy el Lic. Jiménez Cantillo 👨‍🏫","¡Bienvenido a TriangleMaster! 📐","Ingresa tu nombre para comenzar 🚀","Lic. Jiménez Cantillo te da la bienvenida ✨"],
+  map: ["¡Elige un mundo para explorar! 🗺️","¡Completa mundos y gana estrellas! ⭐","El siguiente mundo se desbloquea al terminar el anterior 🔓","¡Tu progreso se guarda automáticamente! ☁️"]
+};
+let _avMsgIdx = {auth:0, map:0}, _avTimer = null;
+function showAvatarFor(key) {
+  const corner = document.getElementById('avatar-corner');
+  const bubble = document.getElementById('avatar-bubble');
+  if (!corner) return;
+  const msgs = AVATAR_MSGS[key];
+  if (!msgs) { corner.style.display='none'; clearInterval(_avTimer); return; }
+  corner.style.display='flex'; clearInterval(_avTimer);
+  function setMsg() { bubble.textContent = msgs[_avMsgIdx[key]%msgs.length]; bubble.classList.add('show'); _avMsgIdx[key]++; }
+  setMsg();
+  _avTimer = setInterval(setMsg, 4000);
+}
+
+document.addEventListener('mousemove', e => {
+  document.querySelectorAll('.av-iris').forEach(iris => {
+    const eye = iris.parentElement;
+    const rect = eye.getBoundingClientRect();
+    const angle = Math.atan2(e.clientY-rect.top-rect.height/2, e.clientX-rect.left-rect.width/2);
+    iris.style.transform = `translate(${Math.cos(angle)*3}px,${Math.sin(angle)*3}px)`;
+  });
+});
+</script>
+
+<!-- JotForm chatbot (solo visible en pantalla de juego) -->
+<script>
+let jotformLoaded = false;
+function loadJotformChat() {
+  if (jotformLoaded) return;
+  jotformLoaded = true;
+  const s = document.createElement('script');
+  s.src = 'https://cdn.jotfor.ms/agent/embedjs/019e0912decf7995ae7d2debd1727b8d16c4/embed.js?autoOpenChatIn=0';
+  document.body.appendChild(s);
+}
+function setJotformVisible(visible) {
+  ['jotform-agent-embed','[id*="jotform-agent"]','[id*="JotformAgent"]','[class*="jotform-agent"]','iframe[src*="jotfor"]']
+    .forEach(sel => document.querySelectorAll(sel).forEach(el => el.style.display=visible?'':'none'));
+}
+const _gameScreen = document.getElementById('screen-game');
+new MutationObserver(() => {
+  if (!_gameScreen.classList.contains('hidden')) { loadJotformChat(); setTimeout(()=>setJotformVisible(true),800); }
+  else setJotformVisible(false);
+}).observe(_gameScreen,{attributes:true,attributeFilter:['class']});
+</script>
+
+</body>
+</html>
